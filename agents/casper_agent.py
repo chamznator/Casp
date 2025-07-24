@@ -1,108 +1,127 @@
 import asyncio
-from typing import Sequence
-from autogen_agentchat.agents import AssistantAgent
-from autogen_agentchat.messages import BaseAgentEvent, BaseChatMessage
+import textwrap
+import logging
+import os
 
-from autogen_agentchat.conditions import TextMentionTermination
-from autogen_agentchat.teams import RoundRobinGroupChat, Swarm
-from autogen_agentchat.ui import Console
+# --- MODIFICATION START ---
+# Import the dedicated client for Ollama
+from autogen_ext.models.ollama import OllamaChatCompletionClient
 from autogen_ext.models.openai import OpenAIChatCompletionClient
-from autogen_ext.agents.web_surfer import MultimodalWebSurfer
-from autogen_agentchat.teams import MagenticOneGroupChat, SelectorGroupChat
+from autogen_core.models import ModelInfo
+# --- MODIFICATION END ---
 
-async def process_request(original_request: str, model_client):
-    # Create the web search agent first as it doesn't depend on others
-    web_search_agent = MultimodalWebSurfer(
-        "WebSearchAgent", 
-        model_client, 
-        animate_actions=True,
-        use_ocr=True,
-        headless=True,
-        to_save_screenshots=True,
-        debug_dir="debug"
-    )
-    
-    # Create the planning agent with a placeholder for handoffs
-    planning_agent = AssistantAgent(
-        name="PlanningAgent",
-        model_client=model_client,
-        system_message="""
-        You are a delegating agent and will speak first.
-        Your job is to break down complex tasks into smaller, manageable subtasks.
-        Your team members available are:
-            WebSearchAgent: Searches for information on the web
-            VerifyAgent: Checks if the task is completed
+from autogen_agentchat.agents import AssistantAgent
+from autogen_agentchat.teams import MagenticOneGroupChat
+from autogen_ext.tools.mcp import McpWorkbench, SseServerParams
+from autogen_agentchat.messages import (
+    TextMessage, ToolCallSummaryMessage, HandoffMessage, SelectSpeakerEvent,
+    ThoughtEvent, ToolCallRequestEvent,
+)
 
-        You will call upon the agents to perform tasks and receive the reply. 
-        Then send the results to the verifyAgent for approval.
+# Be quiet about internals
+logging.getLogger("autogen").setLevel(logging.WARNING)
+os.environ["AUTOGEN_LOG_LEVEL"] = "WARNING"
 
-        When assigning tasks, use this format:
-        1. <agent> : <task>
-        """
-    )
-    
-    # Create the verify agent
-    verify_prompt = (
-        f"You are the verifier who checks if the user request has been completed. "
-        f"Check if the messages are satisfactory for user request '{original_request}'. "
-        "If so, formulate a final response and say TERMINATE. "
-        "If anything is incomplete, send it back and say what is missing."
-    )
-    
-    verify_agent = AssistantAgent(
-        name="VerifyAgent",
-        model_client=model_client,
-        system_message=verify_prompt
-    )
-    
-    
-    termination = TextMentionTermination("TERMINATE")
+MAX_LEN = 120  # Characters to show from long fields
 
-
-    def selector_func(messages: Sequence[BaseAgentEvent | BaseChatMessage]) -> str | None:
-        if messages[-1].source != planning_agent.name:
-            return planning_agent.name
-        return None
-
-
-    # Create the team with all agents
-    team = MagenticOneGroupChat(
-        [web_search_agent, verify_agent],
-        termination_condition=termination,
-        max_turns=8,
-        model_client=model_client,
-    )
-
-    try:
-        await Console(team.run_stream(task=original_request))
-    finally:
-        await web_search_agent.close()
-        await verify_agent.close()
+def shorten(s: str) -> str:
+    """Helper function to shorten long strings for cleaner printing."""
+    s = " ".join(s.split())  # Single-line
+    return textwrap.shorten(s, MAX_LEN, placeholder=" …")
 
 async def main() -> None:
-    # Initialize the model client
-    model_client = OpenAIChatCompletionClient(model="gpt-4o")  # Using gpt-4o for better performance
+    # --- MODIFICATION START ---
+    # Configure the client to use a local Ollama model.
+    # Ensure the model name matches one you have pulled with `ollama pull <model_name>`
+    model_client_chatgpt = OpenAIChatCompletionClient(model="gpt-4o")
+   # 1. Define the capabilities for your Granite vision model.
+    # Define the complete capabilities for your Granite vision model
+    from autogen_core.models import ModelInfo
+
+# Define the complete capabilities with the correct parameter name
+    from autogen_core.models import ModelInfo
+
+# The verified configuration for granite-vision-3.2-2b
+    granite_vision_info = ModelInfo(
+        context_length=128000,
+        vision=True,
+        tool_use=True,         # Set to False unless it *actually* supports tools
+        function_calling=True,
+        json_output=False,
+    )
+
+    # Your client initialization remains the same
+    model_client_ollama = OllamaChatCompletionClient(
+        model="llama3.1:8b",
+        #model_info=granite_vision_info,
+    )
+    # --- MODIFICATION END ---
     
-    try:
+    # This part remains the same. It sets up the Multi-Agent Collaboration Platform workbench.
+    server_params = SseServerParams(url="http://localhost:5021/sse")
+
+    async with McpWorkbench(server_params) as mcp:
+        # The agent is now configured with the Ollama client.
+        agent = AssistantAgent(
+            "web_Browse_assistant",
+            model_client=model_client_chatgpt,
+            workbench=mcp,
+            model_client_stream=False,
+            reflect_on_tool_use=True,
+            # A more explicit system message can help smaller models perform better.
+            system_message="You are a helpful web Browse assistant. You must use the provided tools to answer the user's request. Do not ask for permission. Execute the tools to find the answer and then respond.",
+            max_tool_iterations=3,
+        )
+        
+        # The team is also configured with the Ollama client.
+        team = MagenticOneGroupChat(
+            [agent],
+            model_client=model_client_chatgpt,
+        )
+
+        # The user input loop remains the same.
         while True:
-            # Get user input for the request
-            user_input = input("\nPlease enter your request (or 'exit' to quit): ").strip()
+            # Get user input
+            task = input("\nEnter a task (or 'exit' to quit): ").strip()
             
-            if user_input.lower() == 'exit':
-                print("Exiting the program. Goodbye!")
+            if task.lower() == 'exit':
+                print("Goodbye!")
                 break
                 
-            if not user_input:
-                print("Please enter a valid request.")
+            if not task:
+                print("Please enter a valid task.")
                 continue
                 
-            print(f"\nProcessing request: {user_input}")
-            await process_request(user_input, model_client)
+            print(f"\n🧠 Processing: {task}")
             
-    except KeyboardInterrupt:
-        print("\nProgram interrupted by user.")
-    finally:
-        await model_client.close()
+            # The event streaming loop also remains the same.
+            async for event in team.run_stream(task=task):
+                if isinstance(event, ThoughtEvent):
+                    print(f"🧠 {shorten(event.content)}")
+
+                elif isinstance(event, SelectSpeakerEvent):
+                    print(f"⛳ next speaker → {', '.join(event.content)}")
+
+                elif isinstance(event, HandoffMessage):
+                    print(f"🔀 handoff → {event.target}")
+
+                elif isinstance(event, ToolCallRequestEvent):
+                    # It's helpful to see the arguments passed to the tool
+                    for tool_call in event.content:
+                        print(f"🔧 calling tool: {tool_call.name} with args: {tool_call.arguments}")
+
+                elif isinstance(event, ToolCallSummaryMessage):
+                    # Show first line of the tool summary only
+                    summary = shorten(event.to_text())
+                    print(f"✅ tool result: {summary}")
+
+                elif isinstance(event, TextMessage):
+                    # Final or intermediate chat message
+                    who = event.source
+                    print(f"💬 {who}: {event.content.strip()}")
+
+    # Close the client connection when the program exits.
+    await model_client.close()
 
 if __name__ == "__main__":
     asyncio.run(main())
